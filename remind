@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# remind - a tiny terminal task reminder
+# Storage: one tab-separated line per task in $REMIND_FILE
+#   id <TAB> status(open|done) <TAB> due_epoch(0 = no due time) <TAB> notified(0|1) <TAB> text
+set -euo pipefail
+
+REMIND_DIR="${REMIND_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/remind}"
+REMIND_FILE="$REMIND_DIR/tasks.tsv"
+LOCK_FILE="$REMIND_DIR/.lock"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+CRON_TAG="# remind-check"
+
+mkdir -p "$REMIND_DIR"
+touch "$REMIND_FILE"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RED=$'\e[31m'; C_YEL=$'\e[33m'; C_GRN=$'\e[32m'; C_DIM=$'\e[2m'; C_B=$'\e[1m'; C_0=$'\e[0m'
+else
+  C_RED=; C_YEL=; C_GRN=; C_DIM=; C_B=; C_0=
+fi
+
+die()  { echo "remind: $*" >&2; exit 1; }
+
+usage() {
+  cat <<USAGE
+${C_B}remind${C_0} - terminal task reminder
+
+  remind add "TEXT" [WHEN]     add a task, optionally due at WHEN
+  remind list [-a]             list open tasks (-a also shows done ones)
+  remind done ID...            mark tasks done
+  remind undo ID               reopen a done task
+  remind snooze ID WHEN        change a task's due time (and re-arm its reminder)
+  remind rm ID...              delete tasks
+  remind clear                 delete all done tasks
+  remind due                   print overdue / due-soon tasks (put this in ~/.bashrc)
+  remind check                 send reminders for tasks that just came due (cron runs this)
+  remind install-cron          run 'remind check' every minute via your crontab
+  remind uninstall-cron        remove that crontab entry
+
+WHEN is anything GNU date understands, e.g.
+  "5pm"  "tomorrow 9am"  "in 30 minutes"  "+2 hours"  "2026-12-24 18:00"  "next friday 10:00"
+USAGE
+}
+
+with_lock() { exec 9>"$LOCK_FILE"; flock 9; }
+
+parse_when() {
+  local w="$1"
+  # allow "in 30 minutes" / "+30 min"
+  w="${w#in }"
+  [[ "$w" =~ ^[0-9]+[[:space:]]*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$ ]] && {
+    local n="${w//[!0-9]/}" u="${w//[0-9 ]/}"
+    case "$u" in m|min*|minute*) u=minutes;; h|hr*|hour*) u=hours;; d|day*) u=days;; esac
+    w="+$n $u"
+  }
+  local ts
+  ts="$(date -d "$w" +%s 2>/dev/null)" || die "can't understand time '$1'"
+  # "5pm" when it's already 6pm means tomorrow
+  if (( ts < $(date +%s) )) && [[ ! "$1" =~ [0-9]{4}- ]] && [[ ! "$1" =~ (ago|yesterday) ]]; then
+    local t2; t2="$(date -d "$w tomorrow" +%s 2>/dev/null || true)"
+    [[ -n "$t2" ]] && (( t2 > ts )) && ts="$t2"
+  fi
+  echo "$ts"
+}
+
+fmt_due() {
+  local due="$1" now="$2"
+  (( due == 0 )) && { echo "-"; return; }
+  local day; day="$(date -d "@$due" +%F)"
+  if   [[ "$day" == "$(date +%F)" ]];            then date -d "@$due" "+today %H:%M"
+  elif [[ "$day" == "$(date -d tomorrow +%F)" ]]; then date -d "@$due" "+tomorrow %H:%M"
+  else date -d "@$due" "+%a %d %b %H:%M"; fi
+}
+
+rel() {  # human "in 2h" / "3m ago"
+  local d=$(( $1 - $2 )) s="" a
+  a=${d#-}
+  if   (( a < 60 ));    then s="${a}s"
+  elif (( a < 3600 ));  then s="$((a/60))m"
+  elif (( a < 86400 )); then s="$((a/3600))h$(( (a%3600)/60 ))m"
+  else s="$((a/86400))d"; fi
+  (( d < 0 )) && echo "$s ago" || echo "in $s"
+}
+
+next_id() { awk -F'\t' 'BEGIN{m=0} $1>m{m=$1} END{print m+1}' "$REMIND_FILE"; }
+
+exists() { awk -F'\t' -v id="$1" '$1==id{f=1} END{exit !f}' "$REMIND_FILE"; }
+
+set_field() {  # id field value
+  local tmp; tmp="$(mktemp "$REMIND_DIR/.tmp.XXXX")"
+  awk -F'\t' -v OFS='\t' -v id="$1" -v f="$2" -v v="$3" '$1==id{$f=v} {print}' "$REMIND_FILE" >"$tmp"
+  mv "$tmp" "$REMIND_FILE"
+}
+
+cmd_add() {
+  [[ $# -ge 1 && -n "$1" ]] || die 'usage: remind add "TEXT" [WHEN]'
+  local text="${1//$'\t'/ }" due=0
+  text="${text//$'\n'/ }"
+  [[ $# -ge 2 ]] && due="$(parse_when "${*:2}")"
+  with_lock
+  local id; id="$(next_id)"
+  printf '%s\topen\t%s\t0\t%s\n' "$id" "$due" "$text" >>"$REMIND_FILE"
+  if (( due > 0 )); then
+    echo "Added #$id: $text ${C_DIM}(due $(fmt_due "$due" "$(date +%s)"), $(rel "$due" "$(date +%s)"))${C_0}"
+  else
+    echo "Added #$id: $text"
+  fi
+}
+
+cmd_list() {
+  local all=0; [[ "${1:-}" == "-a" || "${1:-}" == "--all" ]] && all=1
+  local now; now="$(date +%s)"
+  # sort: open first, then by due (no-due last), then id
+  local rows
+  rows="$(awk -F'\t' -v all=$all 'all || $2=="open"' "$REMIND_FILE" |
+          awk -F'\t' -v OFS='\t' '{k=($3==0)?9999999999:$3; print ($2=="open"?0:1), k, $0}' |
+          sort -t$'\t' -k1,1n -k2,2n -k3,3n | cut -f3-)"
+  [[ -z "$rows" ]] && { echo "No tasks. Add one with: remind add \"something\" \"in 1 hour\""; return; }
+  printf "${C_B}%4s  %-16s  %-10s  %s${C_0}\n" ID DUE "" TASK
+  while IFS=$'\t' read -r id st due _ text; do
+    local col="" when; when="$(fmt_due "$due" "$now")"
+    local r=""; (( due > 0 )) && r="$(rel "$due" "$now")"
+    if [[ "$st" == done ]]; then col="$C_DIM"; text="✓ $text"
+    elif (( due > 0 && due <= now )); then col="$C_RED"
+    elif (( due > 0 && due - now <= 3600 )); then col="$C_YEL"; fi
+    printf "%s%4s  %-16s  %-10s  %s%s\n" "$col" "$id" "$when" "$r" "$text" "$C_0"
+  done <<<"$rows"
+}
+
+cmd_done() {
+  [[ $# -ge 1 ]] || die "usage: remind done ID..."
+  with_lock
+  for id in "$@"; do
+    exists "$id" || { echo "remind: no task #$id" >&2; continue; }
+    set_field "$id" 2 done; echo "${C_GRN}Done${C_0} #$id"
+  done
+}
+
+cmd_undo() {
+  [[ $# -eq 1 ]] || die "usage: remind undo ID"
+  with_lock; exists "$1" || die "no task #$1"
+  set_field "$1" 2 open; echo "Reopened #$1"
+}
+
+cmd_snooze() {
+  [[ $# -ge 2 ]] || die "usage: remind snooze ID WHEN"
+  local id="$1" due; due="$(parse_when "${*:2}")"
+  with_lock; exists "$id" || die "no task #$id"
+  set_field "$id" 3 "$due"; set_field "$id" 4 0; set_field "$id" 2 open
+  echo "#$id now due $(fmt_due "$due" "$(date +%s)")"
+}
+
+cmd_rm() {
+  [[ $# -ge 1 ]] || die "usage: remind rm ID..."
+  with_lock
+  for id in "$@"; do
+    exists "$id" || { echo "remind: no task #$id" >&2; continue; }
+    local tmp; tmp="$(mktemp "$REMIND_DIR/.tmp.XXXX")"
+    awk -F'\t' -v id="$id" '$1!=id' "$REMIND_FILE" >"$tmp"; mv "$tmp" "$REMIND_FILE"
+    echo "Deleted #$id"
+  done
+}
+
+cmd_clear() {
+  with_lock
+  local n; n="$(awk -F'\t' '$2=="done"' "$REMIND_FILE" | wc -l)"
+  local tmp; tmp="$(mktemp "$REMIND_DIR/.tmp.XXXX")"
+  awk -F'\t' '$2!="done"' "$REMIND_FILE" >"$tmp"; mv "$tmp" "$REMIND_FILE"
+  echo "Removed $n done task(s)"
+}
+
+cmd_due() {  # quiet if nothing to say, so it's safe in ~/.bashrc
+  local now soon; now="$(date +%s)"; soon=$(( now + ${REMIND_SOON_MINUTES:-60} * 60 ))
+  local out=""
+  while IFS=$'\t' read -r id st due _ text; do
+    [[ "$st" == open ]] && (( due > 0 && due <= soon )) || continue
+    if (( due <= now )); then out+="${C_RED}  ⏰ #$id $text  (overdue, $(rel "$due" "$now"))${C_0}"$'\n'
+    else out+="${C_YEL}  ⏳ #$id $text  ($(rel "$due" "$now"))${C_0}"$'\n'; fi
+  done <"$REMIND_FILE"
+  [[ -n "$out" ]] && printf "${C_B}Reminders:${C_0}\n%s" "$out"
+  return 0
+}
+
+notify() {  # title body
+  local title="$1" body="$2" sent=0
+  # desktop popup (works from cron once we point it at the session bus)
+  if command -v notify-send >/dev/null 2>&1; then
+    export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
+    export DISPLAY="${DISPLAY:-:0}"
+    notify-send -u critical -a remind "$title" "$body" 2>/dev/null && sent=1
+  fi
+  # message on every terminal you have open
+  if [[ "${REMIND_TTY:-1}" == 1 ]]; then
+    local me; me="$(id -un)"
+    for t in $(who | awk -v u="$me" '$1==u{print $2}' | sort -u); do
+      [[ -w "/dev/$t" ]] && printf '\r\n\a\e[1;31m⏰ %s:\e[0m %s\r\n' "$title" "$body" >"/dev/$t" 2>/dev/null && sent=1
+    done
+  fi
+  (( sent )) || echo "⏰ $title: $body"
+}
+
+cmd_check() {
+  with_lock
+  local now; now="$(date +%s)"
+  local hits=()
+  while IFS=$'\t' read -r id st due nt text; do
+    [[ "$st" == open && "$nt" == 0 ]] && (( due > 0 && due <= now )) && hits+=("$id"$'\t'"$text")
+  done <"$REMIND_FILE"
+  for h in "${hits[@]}"; do
+    local id="${h%%$'\t'*}" text="${h#*$'\t'}"
+    notify "Reminder #$id" "$text"
+    set_field "$id" 4 1
+  done
+}
+
+cmd_install_cron() {
+  command -v crontab >/dev/null || die "crontab not found (install cron/cronie first)"
+  local line="* * * * * $SELF check >/dev/null 2>&1 $CRON_TAG"
+  { crontab -l 2>/dev/null | grep -v "$CRON_TAG" || true; echo "$line"; } | crontab -
+  echo "Installed: $line"
+}
+
+cmd_uninstall_cron() {
+  { crontab -l 2>/dev/null | grep -v "$CRON_TAG" || true; } | crontab -
+  echo "Removed the remind cron entry"
+}
+
+cmd="${1:-list}"; shift || true
+case "$cmd" in
+  add|a)              cmd_add "$@" ;;
+  list|ls|l)          cmd_list "$@" ;;
+  done|d)             cmd_done "$@" ;;
+  undo)               cmd_undo "$@" ;;
+  snooze|s)           cmd_snooze "$@" ;;
+  rm|del|delete)      cmd_rm "$@" ;;
+  clear)              cmd_clear ;;
+  due)                cmd_due ;;
+  check)              cmd_check ;;
+  install-cron)       cmd_install_cron ;;
+  uninstall-cron)     cmd_uninstall_cron ;;
+  -h|--help|help)     usage ;;
+  *)                  die "unknown command '$cmd' (try: remind help)" ;;
+esac
